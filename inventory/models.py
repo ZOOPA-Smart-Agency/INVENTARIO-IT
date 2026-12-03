@@ -282,6 +282,7 @@ class Device(models.Model):
     class State(models.TextChoices):
         IN_USE = "uso"
         AVAILABLE = "disponible"
+        PREPARE = "preparar"  # not ready to hand out: needs reinstalling, setting up again or cleaning
         REPAIR = "reparacion"
         FAULTY = "averiado"  # broken and unusable, not yet sent for repair, replaced or retired
         RETIRED = "descartado"
@@ -310,6 +311,8 @@ class Device(models.Model):
     notas = models.TextField(blank=True)
     # data checks someone looked at and chose to ignore for this device (their keys, as the web app names them)
     checks_ignored = models.JSONField(default=list, blank=True)
+    # while it needs preparing: what has to be done, ticked off as it is ({"id", "k": a standard task or "", "t": own text, "done": date or None})
+    prep_tasks = models.JSONField(default=list, blank=True)
 
     cpu = models.ForeignKey(Cpu, null=True, blank=True, on_delete=models.PROTECT)
     cpu_rep = models.CharField(max_length=3, choices=TRI, blank=True)

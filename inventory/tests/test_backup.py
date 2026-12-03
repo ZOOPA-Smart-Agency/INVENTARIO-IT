@@ -354,7 +354,8 @@ class BackupCompletenessTests(TestCase):
         device = Device.objects.first()
         m.DiskReading.objects.create(device=device, fecha="2026-01-01", drive="512 GB SSD", health="ok", wear=3, hours=100)
         m.Disk.objects.filter(device=device).update(health="warning", wear=12.5, hours=4321, checked="2026-06-01")
-        Device.objects.filter(pk=device.pk).update(bat_cycles=321, checks_ignored=["usb_nic"])
+        Device.objects.filter(pk=device.pk).update(bat_cycles=321, checks_ignored=["usb_nic"],
+                                                  prep_tasks=[{"id": 1, "k": "os", "t": "", "done": "2026-03-01"}])
         m.BatteryReading.objects.create(device=device, fecha="2026-02-01", salud=91, ciclos=300)
         before = self.dump()
         raw = self.export(password=BACKUP_PW).content

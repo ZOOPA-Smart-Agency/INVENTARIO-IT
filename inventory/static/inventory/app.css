@@ -141,8 +141,9 @@ a[target="_blank"]::after { content: ""; display: inline-block; width: 0.85em; h
 .stack { display: grid; gap: 20px; align-content: start; min-width: 0; }
 @media (max-width: 420px) { .grid2, .grid3 { grid-template-columns: 1fr; } }
 
-.stats { display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; }
-@media (max-width: 760px) { .stats { grid-template-columns: repeat(2, 1fr); } .stats .stat:last-child { grid-column: 1 / -1; } }
+.stats { display: grid; grid-template-columns: repeat(6, 1fr); gap: 12px; }
+@media (max-width: 1180px) { .stats { grid-template-columns: repeat(3, 1fr); } }
+@media (max-width: 760px) { .stats { grid-template-columns: repeat(2, 1fr); } }
 .stat { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r); padding: 14px 16px; text-decoration: none; color: inherit; display: grid; gap: 2px; }
 .stat:hover { border-color: var(--accent); }
 .stat b { font-family: var(--f-display); font-size: 30px; font-weight: 700; line-height: 1.1; font-variant-numeric: tabular-nums; }
@@ -161,6 +162,11 @@ dd.mono, dd .mono { white-space: nowrap; overflow-wrap: normal; }
 .st-disponible, .st-on { background: var(--ok-bg); color: var(--ok); }
 .st-reparacion, .st-abierta, .st-admin { background: var(--warn-bg); color: var(--warn); }
 .st-averiado { background: var(--bad-bg); color: var(--bad); }
+.st-preparar { background: var(--prep-bg); color: var(--prep); }
+/* "needs preparing": its own colour (violet), apart from repair (amber) and faulty (red) */
+:root { --prep: #6f42c1; --prep-bg: rgba(111, 66, 193, 0.14); }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --prep: #bf9cff; --prep-bg: rgba(160, 120, 255, 0.2); } }
+:root[data-theme="dark"] { --prep: #bf9cff; --prep-bg: rgba(160, 120, 255, 0.2); }
 .st-descartado, .st-resuelta, .st-read, .st-off { background: var(--mute-bg); color: var(--mute); }
 .st-perdido { background: var(--bad-bg); color: var(--bad); }
 .chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
@@ -1105,3 +1111,13 @@ td.rowacts { padding-left: 4px; padding-right: 8px; }
 td.rowacts .row { flex-direction: column; gap: 6px; flex-wrap: nowrap; align-items: flex-end; }   /* stacked: the tables are wide already */
 td.rowacts .iconbtn svg.i { width: 15px; height: 15px; }
 td.rowacts .iconbtn[data-act^="borrar"]:hover { color: var(--bad); border-color: var(--bad); }
+/* a device's preparation checklist; the dialogs' part of it shows only for "needs preparing" */
+.prepbox { display: contents; }
+.prepbox[hidden] { display: none; }
+.panel.prep { margin-bottom: 16px; }
+.panel.prep .prdel { flex: none; width: 30px; height: 30px; color: var(--muted); }
+.panel.prep .prdel:hover { color: var(--bad); }
+.panel.prep .prdel svg { width: 16px; height: 16px; }
+.prep-ok { margin: 10px 0 0; color: var(--ok); font-weight: 600; }
+.pradd { display: flex; gap: 8px; margin-top: 12px; }
+.pradd input { flex: 1; min-width: 0; }

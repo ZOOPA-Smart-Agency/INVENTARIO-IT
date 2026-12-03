@@ -43,6 +43,8 @@ TRI_VALUES = {"", "yes", "no"}
 OS_NUMBER = re.compile(r"\d+(\.\d+){0,3}")  # an exact system version: "26.2.1"
 UNIT_VALUES = {"GHz", "MHz", "GB", "MB", "TB", "MT/s", "Mbps", "Gbps"}
 INCIDENT_TYPES = {"fault", "repair", "part", "maint", "loss"}
+PREP_TASKS = ("wipe", "os", "update", "setup", "clean")  # the usual jobs before a device is handed out again
+PREP_MAX = 30
 CONDITIONS = {"good", "worn", "damaged"}
 DISPOSALS = {"recycle", "sale", "donation", "lease"}
 RETIRED = {Device.State.RETIRED, Device.State.LOST}
@@ -463,8 +465,8 @@ def device_assign(request, body, pk):
     employee, dept = fk(body, "employeeId", Employee), fk(body, "deptId", m.Department)
     if (employee is None) == (dept is None) or (employee is not None and employee.estado != Employee.State.ACTIVE):
         raise ApiError("err_invalid")
-    if device.estado in RETIRED or device.estado == Device.State.FAULTY or open_assignment(device):
-        raise ApiError("err_conflict", 409)  # retired, lost or unusable devices are not handed out
+    if device.estado in RETIRED or device.estado in (Device.State.FAULTY, Device.State.PREPARE) or open_assignment(device):
+        raise ApiError("err_conflict", 409)  # retired, lost, unusable or not yet prepared devices are not handed out
     location = fk(body, "loc", m.Location)
     if location is None:
         raise ApiError("err_required")
@@ -487,7 +489,7 @@ def device_return(request, body, pk):
     assignment = open_assignment(device)
     if assignment is None:
         raise ApiError("err_conflict", 409)
-    next_state = choice(body, "next", {Device.State.AVAILABLE, Device.State.REPAIR, Device.State.FAULTY, Device.State.RETIRED})
+    next_state = choice(body, "next", {Device.State.AVAILABLE, Device.State.PREPARE, Device.State.REPAIR, Device.State.FAULTY, Device.State.RETIRED})
     if not next_state:
         raise ApiError("err_invalid")
     assignment.hasta = date(body, "hasta", timezone.localdate())
@@ -497,6 +499,7 @@ def device_return(request, body, pk):
     note = text(body, "notas", 1000)
     if note:
         assignment.notas = append_note(assignment.notas, note, ". ")
+    _set_prep(device, next_state, body)
     assignment.save()
     device.estado = next_state
     storage = m.Location.objects.filter(tipo="storage").first()
@@ -663,6 +666,38 @@ def device_status(request, body, pk):
     _set_status(request, get_or_404(Device, pk), body)
 
 
+def _prep_tasks(body):
+    """The checklist chosen when a device is set to "needs preparing": {"prep": {"tasks": [standard keys], "extra": [own texts]}}.
+    Nothing given is an empty list: a device can need preparing without one."""
+    prep = body.get("prep")
+    if prep is None:
+        return []
+    if not isinstance(prep, dict):
+        raise ApiError("err_invalid")
+    keys, extra = prep.get("tasks") or [], prep.get("extra") or []
+    if not isinstance(keys, list) or not isinstance(extra, list) or not all(k in PREP_TASKS for k in keys if isinstance(k, str)) \
+            or not all(isinstance(x, str) for x in [*keys, *extra]):
+        raise ApiError("err_invalid")
+    items = [{"k": k, "t": ""} for k in PREP_TASKS if k in keys]  # in the usual order, once each
+    seen = set()
+    for x in extra:
+        x = " ".join(x.split())[:200]
+        if x and x.lower() not in seen:
+            seen.add(x.lower())
+            items.append({"k": "", "t": x})
+    if len(items) > PREP_MAX:
+        raise ApiError("err_invalid")
+    return [{"id": i + 1, **it, "done": None} for i, it in enumerate(items)]
+
+
+def _set_prep(device, new_state, body):
+    """Starting to prepare a device sets its checklist; leaving that status clears it."""
+    if new_state == Device.State.PREPARE:
+        device.prep_tasks = _prep_tasks(body)
+    elif device.prep_tasks:
+        device.prep_tasks = []
+
+
 def _set_status(request, device, body):
     """A device's new status, with what goes with it (ends the assignment, disposal details, a note). Shared by one
     device's Change status and the device list's bulk change, so both follow the same rules."""
@@ -675,6 +710,7 @@ def _set_status(request, device, body):
     if assignment and new_state in {Device.State.AVAILABLE, Device.State.RETIRED, Device.State.LOST}:
         assignment.hasta = max(timezone.localdate(), assignment.desde)  # never before it started
         assignment.save()
+    _set_prep(device, new_state, body)
     device.estado = new_state
     if new_state == Device.State.RETIRED:
         device.destino = choice(body, "metodo", DISPOSALS)
@@ -791,6 +827,48 @@ def employee_update(request, body, pk):
 
 
 LEAVER_TASKS = ("accounts", "mail", "licences", "access", "files")
+
+
+@endpoint("POST", role="edit")
+def device_prep(request, body, pk):
+    """The checklist of a device that needs preparing: {op: "tick", id, done} | {op: "add", text or k} | {op: "remove", id}."""
+    device = Device.objects.select_for_update().filter(pk=pk).first()
+    if device is None:
+        raise ApiError("err_not_found", 404)
+    if device.estado != Device.State.PREPARE:
+        raise ApiError("err_conflict", 409)
+    items = [dict(x) for x in device.prep_tasks or []]
+    op = body.get("op")
+    found = lambda: next((x for x in items if type(body.get("id")) is int and body["id"] == x.get("id")), None)  # not True for 1
+    if op == "tick":
+        item = found()
+        if item is None or not isinstance(body.get("done"), bool):
+            raise ApiError("err_invalid")
+        if body["done"] == bool(item["done"]):
+            return {"device": device_json(device)}
+        item["done"] = timezone.localdate().isoformat() if body["done"] else None
+        key = "log_prep_done" if body["done"] else "log_prep_undone"
+    elif op == "add":
+        k = body.get("k") or ""
+        t = " ".join(body["text"].split())[:200] if isinstance(body.get("text"), str) else ""
+        if (k and k not in PREP_TASKS) or bool(k) == bool(t) or len(items) >= PREP_MAX \
+                or (k and any(x["k"] == k for x in items)) or (t and any(x["t"].lower() == t.lower() for x in items)):
+            raise ApiError("err_invalid")
+        item = {"id": max((x["id"] for x in items), default=0) + 1, "k": k, "t": t, "done": None}
+        items.append(item)
+        key = "log_prep_added"
+    elif op == "remove":
+        item = found()
+        if item is None:
+            raise ApiError("err_invalid")
+        items.remove(item)
+        key = "log_prep_removed"
+    else:
+        raise ApiError("err_invalid")
+    device.prep_tasks = items
+    device.save(update_fields=["prep_tasks"])
+    audit(request, key, {"tag": device.tag, "prepK": item["k"], "prepT": item["t"]}, device)
+    return {"device": device_json(device)}
 
 
 @endpoint("POST", role="edit")
@@ -1326,7 +1404,7 @@ def backups_auto(request, body):
 
 LOG_KINDS = {
     "devices": ("log_created", "log_edited", "log_assigned", "log_returned", "log_incident", "log_repair", "log_resolved",
-                "log_status", "log_asg_edited", "log_asg_deleted", "log_inc_edited", "log_inc_deleted", "log_check_ignored", "log_check_reset", "log_agent_created", "log_agent_updated"),
+                "log_status", "log_asg_edited", "log_asg_deleted", "log_inc_edited", "log_inc_deleted", "log_prep_done", "log_prep_undone", "log_prep_added", "log_prep_removed", "log_check_ignored", "log_check_reset", "log_agent_created", "log_agent_updated"),
     "people": ("log_emp_created", "log_emp_edited", "log_left", "log_back", "log_onleave"),
     "access": ("log_login", "log_login_failed", "log_logout", "log_user_created", "log_user_edited", "log_user_on",
                "log_user_off", "log_pwchanged", "log_photo_removed"),

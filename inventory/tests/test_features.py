@@ -167,6 +167,96 @@ class AutoBackupSettingsTests(Base):
         self.assertEqual((r["updater"], r["last"]["status"], r["files"][0]["name"]), (True, "ok", "auto-20261123-0200.sql.gz"))
 
 
+class PrepareStatusTests(Base):
+    """A device that needs preparing (reinstalling, setting up, cleaning) is not handed out until it is ready again."""
+
+    def test_prepare_flow(self):
+        tech = self.client_for(self.tech)
+        loc = m.Location.objects.first()
+        device = Device.objects.create(tag="PREP-1", serial="S-PREP-1", type=m.DeviceType.objects.first(), loc=loc, estado="disponible")
+        person = Employee.objects.filter(estado="activo").first()
+        assign = {"employeeId": str(person.pk), "loc": str(loc.pk), "desde": "2026-01-01"}
+        # handed back for preparing
+        self.assertEqual(self.send(tech, "post", f"devices/{device.pk}/assign", assign).status_code, 200)
+        r = self.send(tech, "post", f"devices/{device.pk}/return", {"next": "preparar", "hasta": "2026-02-01", "condicion": "worn"})
+        self.assertEqual(r.status_code, 200, r.content)
+        device.refresh_from_db()
+        self.assertEqual(device.estado, "preparar")
+        # not handed out while it is not ready
+        r = self.send(tech, "post", f"devices/{device.pk}/assign", {**assign, "desde": "2026-02-02"})
+        self.assertEqual(r.json()["error"], "err_conflict")
+        # ready: available again, and it can be handed out
+        self.assertEqual(self.send(tech, "post", f"devices/{device.pk}/status", {"estado": "disponible"}).status_code, 200)
+        self.assertEqual(self.send(tech, "post", f"devices/{device.pk}/assign", {**assign, "desde": "2026-02-02"}).status_code, 200)
+        # someone already has it: preparing keeps the assignment, ready puts it back in use
+        self.assertEqual(self.send(tech, "post", f"devices/{device.pk}/status", {"estado": "preparar"}).status_code, 200)
+        device.refresh_from_db()
+        self.assertEqual(device.estado, "preparar")
+        self.assertTrue(device.assignments.filter(hasta=None).exists())
+        self.assertEqual(self.send(tech, "post", f"devices/{device.pk}/status", {"estado": "uso"}).status_code, 200)
+        device.refresh_from_db()
+        self.assertEqual(device.estado, "uso")
+        # several at once from the device list
+        other = Device.objects.create(tag="PREP-2", serial="S-PREP-2", type=m.DeviceType.objects.first(), loc=loc, estado="disponible")
+        r = self.send(tech, "post", "devices/bulk", {"ids": [str(other.pk)], "action": "status", "estado": "preparar"})
+        self.assertEqual(r.status_code, 200, r.content)
+        other.refresh_from_db()
+        self.assertEqual(other.estado, "preparar")
+
+
+    def test_prepare_checklist(self):
+        tech, reader = self.client_for(self.tech), self.client_for(self.reader)
+        loc = m.Location.objects.first()
+        device = Device.objects.create(tag="PREP-3", serial="S-PREP-3", type=m.DeviceType.objects.first(), loc=loc, estado="disponible")
+        url = f"devices/{device.pk}/prep"
+        # not while it does not need preparing
+        self.assertEqual(self.send(tech, "post", url, {"op": "add", "k": "os"}).status_code, 409)
+        # chosen with the status: the usual ones in their order, then its own, once each
+        r = self.send(tech, "post", f"devices/{device.pk}/status",
+                      {"estado": "preparar", "prep": {"tasks": ["clean", "os"], "extra": ["  Cambiar  teclado ", "cambiar teclado", ""]}})
+        self.assertEqual(r.status_code, 200, r.content)
+        device.refresh_from_db()
+        self.assertEqual([(x["id"], x["k"], x["t"], x["done"]) for x in device.prep_tasks],
+                         [(1, "os", "", None), (2, "clean", "", None), (3, "", "Cambiar teclado", None)])
+        for bad in ({"tasks": ["fly"]}, {"tasks": "os"}, {"extra": [3]}, "os", {"extra": [f"Tarea {i}" for i in range(31)]}):
+            other = Device.objects.create(tag=f"PREP-X{Device.objects.count()}", serial="S", type=m.DeviceType.objects.first(), loc=loc)
+            self.assertEqual(self.send(tech, "post", f"devices/{other.pk}/status", {"estado": "preparar", "prep": bad}).json()["error"], "err_invalid", bad)
+        # ticking off, adding and removing
+        self.assertEqual(self.send(reader, "post", url, {"op": "tick", "id": 1, "done": True}).status_code, 403)
+        r = self.send(tech, "post", url, {"op": "tick", "id": 1, "done": True}).json()["device"]["prep"]
+        self.assertTrue(r[0]["done"])
+        self.assertEqual(AuditEvent.objects.filter(key="log_prep_done").first().args, {"tag": "PREP-3", "prepK": "os", "prepT": ""})
+        n = AuditEvent.objects.count()
+        self.send(tech, "post", url, {"op": "tick", "id": 1, "done": True})
+        self.assertEqual(AuditEvent.objects.count(), n, "already done: nothing logged")
+        self.assertIsNone(self.send(tech, "post", url, {"op": "tick", "id": 1, "done": False}).json()["device"]["prep"][0]["done"])
+        r = self.send(tech, "post", url, {"op": "add", "k": "wipe"}).json()["device"]["prep"]
+        self.assertEqual((r[-1]["id"], r[-1]["k"]), (4, "wipe"))
+        r = self.send(tech, "post", url, {"op": "add", "text": "Pegatina con el nombre"}).json()["device"]["prep"]
+        self.assertEqual((r[-1]["id"], r[-1]["t"]), (5, "Pegatina con el nombre"))
+        for bad in ({"op": "add", "k": "wipe"}, {"op": "add", "text": "cambiar TECLADO"}, {"op": "add"}, {"op": "add", "k": "os", "text": "x"},
+                    {"op": "add", "k": "fly"}, {"op": "tick", "id": 99, "done": True}, {"op": "tick", "id": "1", "done": True}, {"op": "tick", "id": True, "done": True},
+                    {"op": "tick", "id": 1, "done": "yes"}, {"op": "remove", "id": 99}, {"op": "jump"}):
+            self.assertEqual(self.send(tech, "post", url, bad).json()["error"], "err_invalid", bad)
+        r = self.send(tech, "post", url, {"op": "remove", "id": 3}).json()["device"]["prep"]
+        self.assertEqual([x["id"] for x in r], [1, 2, 4, 5])
+        self.assertEqual(AuditEvent.objects.filter(key="log_prep_removed").first().args["prepT"], "Cambiar teclado")
+        # ready: the list goes with the status
+        self.send(tech, "post", f"devices/{device.pk}/status", {"estado": "disponible"})
+        device.refresh_from_db()
+        self.assertEqual(device.prep_tasks, [])
+        # on a return, and for several at once
+        person = Employee.objects.filter(estado="activo").first()
+        self.send(tech, "post", f"devices/{device.pk}/assign", {"employeeId": str(person.pk), "loc": str(loc.pk), "desde": "2026-01-01"})
+        self.send(tech, "post", f"devices/{device.pk}/return", {"next": "preparar", "condicion": "good", "hasta": "2026-02-01", "prep": {"tasks": ["wipe"]}})
+        device.refresh_from_db()
+        self.assertEqual([x["k"] for x in device.prep_tasks], ["wipe"])
+        other = Device.objects.create(tag="PREP-4", serial="S-PREP-4", type=m.DeviceType.objects.first(), loc=loc)
+        self.send(tech, "post", "devices/bulk", {"ids": [str(other.pk)], "action": "status", "estado": "preparar", "prep": {"tasks": ["update"], "extra": ["Etiqueta"]}})
+        other.refresh_from_db()
+        self.assertEqual([(x["k"], x["t"]) for x in other.prep_tasks], [("update", ""), ("", "Etiqueta")])
+
+
 class HistoryCorrectionTests(Base):
     """Administrators can correct everything about a hand-over or a fault, or delete one; nobody else can."""
 

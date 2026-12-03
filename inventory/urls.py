@@ -31,6 +31,7 @@ urlpatterns = [
     path("api/devices/<int:pk>/return", api.device_return),
     path("api/devices/<int:pk>/incidents", api.device_incident),
     path("api/devices/<int:pk>/status", api.device_status),
+    path("api/devices/<int:pk>/prep", api.device_prep),
     path("api/devices/<int:pk>/checks", api.device_checks),
     path("api/devices/<int:pk>/history", api.device_history),
     path("api/devices/<int:pk>/share", api.device_share),
